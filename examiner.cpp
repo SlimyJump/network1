@@ -688,6 +688,17 @@ void AnalyzeCapture(const JsonValue& root, const std::string& filename)
             std::cout << "  REVIEW: " << finding << "\n";
     }
     std::cout << "  These are context-dependent indicators; legitimate software can trigger them. The capture has no domain reputation, packet contents, or executable hashes.\n";
+
+    std::cout << "\n[9] MANUAL PID / PORT VERIFICATION\n"
+              << "  While the connection is active, check its PID with:\n"
+              << "    tasklist /FI \"PID eq 4448\"\n"
+              << "  Replace 4448 with the PID shown in this report. You can also find the PID in Task Manager's Details tab.\n"
+              << "  tasklist shows the executable name. For the image path, use Task Manager's Details tab (enable the Image path name column),\n"
+              << "  or run in PowerShell: Get-Process -Id 4448 | Select-Object Id,ProcessName,Path\n"
+              << "  Check listening and established sockets with:\n"
+              << "    netstat -ano\n"
+              << "  Match the PID in each relevant row to a running executable and confirm it is a service or app you recognize.\n"
+              << "  If the process has already exited, it may no longer appear in Tasklist or netstat.\n";
     std::cout << "====================================================================\n";
 }
 
