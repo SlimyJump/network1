@@ -432,6 +432,7 @@ void AnalyzeCapture(const JsonValue& root, const std::string& filename)
     const auto& interfaces = root.Get("interfaces").AsArray();
     const auto& proto = root.Get("protocol_stack_deltas");
     const auto& endpoints = root.Get("endpoints").AsArray();
+    const auto& pidChecks = root.Get("pid_checks").AsArray();
 
     std::vector<std::string> alerts;
 
@@ -689,16 +690,42 @@ void AnalyzeCapture(const JsonValue& root, const std::string& filename)
     }
     std::cout << "  These are context-dependent indicators; legitimate software can trigger them. The capture has no domain reputation, packet contents, or executable hashes.\n";
 
-    std::cout << "\n[9] MANUAL PID / PORT VERIFICATION\n"
-              << "  While the connection is active, check its PID with:\n"
-              << "    tasklist /FI \"PID eq 4448\"\n"
-              << "  Replace 4448 with the PID shown in this report. You can also find the PID in Task Manager's Details tab.\n"
-              << "  tasklist shows the executable name. For the image path, use Task Manager's Details tab (enable the Image path name column),\n"
-              << "  or run in PowerShell: Get-Process -Id 4448 | Select-Object Id,ProcessName,Path\n"
-              << "  Check listening and established sockets with:\n"
-              << "    netstat -ano\n"
-              << "  Match the PID in each relevant row to a running executable and confirm it is a service or app you recognize.\n"
-              << "  If the process has already exited, it may no longer appear in Tasklist or netstat.\n";
+    std::cout << "\n[9] PID VERIFICATION SUMMARY (checked after capture)\n";
+    if (pidChecks.empty())
+    {
+        std::cout << "  No PID verification records were found (this capture may predate PID checks or contain no endpoints).\n";
+    }
+    else
+    {
+        size_t pathVerified = 0;
+        size_t runningNoPath = 0;
+        size_t notRunning = 0;
+        size_t unavailable = 0;
+        for (const auto& check : pidChecks)
+        {
+            const std::string status = check.Get("status").AsString("unknown");
+            if (status == "running_path_verified") ++pathVerified;
+            else if (status == "running_path_unavailable") ++runningNoPath;
+            else if (status == "not_running") ++notRunning;
+            else ++unavailable;
+
+            std::cout << "  PID " << check.Get("pid").AsUInt64()
+                      << " (" << check.Get("captured_process").AsString("unknown") << "): ";
+            if (status == "running_path_verified")
+                std::cout << "running; image path " << check.Get("image_path").AsString("unavailable");
+            else if (status == "running_path_unavailable")
+                std::cout << "running; Windows did not provide the image path";
+            else if (status == "not_running")
+                std::cout << "not running when checked (it may have exited after the observation)";
+            else
+                std::cout << "could not verify (access denied or process information unavailable)";
+            std::cout << "\n";
+        }
+        std::cout << "  Summary: " << pidChecks.size() << " unique PIDs; " << pathVerified
+                  << " running with path verified, " << runningNoPath << " running without path, "
+                  << notRunning << " no longer running, " << unavailable << " unavailable.\n"
+                  << "  These checks describe process state at the end of capture. A PID match does not establish that software is safe.\n";
+    }
     std::cout << "====================================================================\n";
 }
 

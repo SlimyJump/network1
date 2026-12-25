@@ -446,6 +446,44 @@ std::map<DWORD, std::string> SnapshotProcessNames()
     return names;
 }
 
+struct PidCheck
+{
+    DWORD pid = 0;
+    bool running = false;
+    std::string processName;
+    std::string imagePath;
+    std::string status;
+};
+
+PidCheck CheckProcessId(DWORD pid, const std::string& capturedName)
+{
+    PidCheck check;
+    check.pid = pid;
+    check.processName = capturedName;
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process)
+    {
+        check.status = GetLastError() == ERROR_INVALID_PARAMETER ? "not_running" : "access_denied_or_unavailable";
+        return check;
+    }
+
+    check.running = true;
+    wchar_t imagePath[32768] = {};
+    DWORD pathLength = static_cast<DWORD>(sizeof(imagePath) / sizeof(imagePath[0]));
+    if (QueryFullProcessImageNameW(process, 0, imagePath, &pathLength))
+    {
+        check.imagePath = WideToUtf8(imagePath);
+        check.status = "running_path_verified";
+    }
+    else
+    {
+        check.status = "running_path_unavailable";
+    }
+    CloseHandle(process);
+    return check;
+}
+
 struct InterfaceStats
 {
     ULONG ifIndex = 0;
@@ -895,6 +933,13 @@ int RunUnprivilegedActivityCapture()
         connectionsByProcess[procLabel]++;
     }
 
+    std::map<DWORD, PidCheck> pidChecks;
+    for (const auto& [key, ep] : endpoints)
+    {
+        if (pidChecks.find(ep.pid) == pidChecks.end())
+            pidChecks.emplace(ep.pid, CheckProcessId(ep.pid, ep.processName));
+    }
+
     const std::string outFilename = "network_activity.json";
     std::ofstream jsonOut(outFilename, std::ios::trunc);
     if (!jsonOut)
@@ -1009,6 +1054,21 @@ int RunUnprivilegedActivityCapture()
         jsonOut << "    \"udp_ipv6\": null\n";
     jsonOut << "  },\n";
 
+    jsonOut << "  \"pid_checks\": [\n";
+    {
+        size_t idx = 0;
+        for (const auto& [pid, check] : pidChecks)
+        {
+            jsonOut << "    { \"pid\": " << pid
+                    << ", \"captured_process\": \"" << JsonEscape(check.processName)
+                    << "\", \"running_at_check\": " << (check.running ? "true" : "false")
+                    << ", \"status\": \"" << JsonEscape(check.status)
+                    << "\", \"image_path\": \"" << JsonEscape(check.imagePath) << "\" }"
+                    << (++idx < pidChecks.size() ? "," : "") << "\n";
+        }
+    }
+    jsonOut << "  ],\n";
+
     // Endpoints array
     jsonOut << "  \"endpoints\": [\n";
     {
@@ -1063,6 +1123,14 @@ int RunUnprivilegedActivityCapture()
               << " (" << tcpCount << " TCP, " << udpCount << " UDP, "
               << publicRemoteIps.size() << " unique public remote IPs)\n"
               << "  Saved structured analysis output to: " << outFilename << "\n";
+    std::cout << "  PID verification: " << pidChecks.size() << " unique PIDs checked\n";
+    for (const auto& [pid, check] : pidChecks)
+    {
+        std::cout << "    PID " << pid << " (" << check.processName << "): " << check.status;
+        if (!check.imagePath.empty())
+            std::cout << " | " << check.imagePath;
+        std::cout << "\n";
+    }
 
     return 0;
 }

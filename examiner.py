@@ -54,7 +54,11 @@ prompt = (
     "Analyze the following network_activity.json data and determine if there is any "
     "potentially malicious network activity (such as suspicious external IPs or domains, "
     "unusual ports, port scanning, data exfiltration, beaconing, or anomalous traffic). "
-    "List any suspicious entries with reasons, or state if no clear malicious activity is found.\n\n"
+    "Summarize the pid_checks array in plain language: report how many unique PIDs were "
+    "checked, which were still running, which had an image path verified, which had exited, "
+    "and which could not be checked. Connect each PID to its captured process name and path "
+    "when available. Explain that these checks happened after capture and are not a malware verdict. "
+    "Then list suspicious network entries with reasons, or state if no clear malicious activity is found.\n\n"
     f"```json\n{network_data}\n```"
 )
 
