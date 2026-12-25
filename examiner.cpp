@@ -510,6 +510,8 @@ void AnalyzeCapture(const JsonValue& root, const std::string& filename)
     std::vector<const JsonValue*> publicEndpoints;
     std::vector<const JsonValue*> lifecycleEvents;
     std::vector<const JsonValue*> wildcardListeners;
+    std::vector<std::string> reviewFindings;
+    std::map<std::string, size_t> publicEndpointCountByProcess;
 
     for (const auto& ep : endpoints)
     {
@@ -538,6 +540,16 @@ void AnalyzeCapture(const JsonValue& root, const std::string& filename)
         {
             ps.publicRemote++;
             publicEndpoints.push_back(&ep);
+            ++publicEndpointCountByProcess[key];
+
+            if (proc.empty() || proc == "unknown")
+            {
+                reviewFindings.push_back(
+                    "Public endpoint " + ep.Get("remote_ip").AsString("unknown") + ":" +
+                    std::to_string(ep.Get("remote_port").AsUInt64()) +
+                    " has no process name; attribution may be incomplete (PID " +
+                    std::to_string(pid) + ")");
+            }
         }
         if (lifecycle != "persistent")
             lifecycleEvents.push_back(&ep);
@@ -553,6 +565,26 @@ void AnalyzeCapture(const JsonValue& root, const std::string& filename)
     procList.reserve(procMap.size());
     for (const auto& [k, v] : procMap)
         procList.push_back(v);
+
+    for (const auto& [key, count] : publicEndpointCountByProcess)
+    {
+        if (count >= 10)
+        {
+            const auto separator = key.rfind('|');
+            const std::string processName = separator == std::string::npos ? key : key.substr(0, separator);
+            const std::string pid = separator == std::string::npos ? "unknown" : key.substr(separator + 1);
+            reviewFindings.push_back(
+                processName + " (PID " + pid + ") had " + std::to_string(count) +
+                " public endpoints in this capture; review the destinations and whether this is expected");
+        }
+    }
+
+    if (!wildcardListeners.empty())
+    {
+        reviewFindings.push_back(
+            std::to_string(wildcardListeners.size()) +
+            " wildcard listener/bound endpoint(s) use 0.0.0.0 or ::; check whether each service should listen on all local interfaces");
+    }
 
     std::sort(procList.begin(), procList.end(),
               [](const ProcessStats& a, const ProcessStats& b)
@@ -644,6 +676,18 @@ void AnalyzeCapture(const JsonValue& root, const std::string& filename)
         for (const auto& alert : alerts)
             std::cout << "  ! " << alert << "\n";
     }
+
+    std::cout << "\n[8] HEURISTIC SECURITY REVIEW (not a malware verdict)\n";
+    if (reviewFindings.empty())
+    {
+        std::cout << "  No review indicators matched in the captured endpoint data. This does not establish that the host is clean.\n";
+    }
+    else
+    {
+        for (const auto& finding : reviewFindings)
+            std::cout << "  REVIEW: " << finding << "\n";
+    }
+    std::cout << "  These are context-dependent indicators; legitimate software can trigger them. The capture has no domain reputation, packet contents, or executable hashes.\n";
     std::cout << "====================================================================\n";
 }
 
