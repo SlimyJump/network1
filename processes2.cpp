@@ -142,7 +142,7 @@ std::wstring BaseNameFromPath(const std::wstring& path) {
 
 // Classic Process TypeGroup1 layout:
 // UniqueProcessKey (pointer), ProcessId (ULONG), ParentId (ULONG), SessionId (ULONG),
-// ExitStatus (LONG), DirectoryTableBase (pointer), UserSID (SID), ImageFileName (null-terminated string)
+// ExitStatus (LONG), DirectoryTableBase (pointer), UserSID (variable/optional), ImageFileName (final string)
 void ParseProcessRecord(PEVENT_RECORD record, EventQueue* queue) {
     if (!record || !queue) {
         return;
@@ -165,9 +165,9 @@ void ParseProcessRecord(PEVENT_RECORD record, EventQueue* queue) {
     const size_t pidOffset = ptrSize;
     const size_t parentOffset = ptrSize + 4;
     const size_t exitOffset = ptrSize + 12;
-    const size_t sidOffset = ptrSize * 2 + 16;
+    const size_t minPayloadEnd = ptrSize * 2 + 16;
 
-    if (size < sidOffset) {
+    if (size < minPayloadEnd) {
         return;
     }
 
@@ -178,44 +178,26 @@ void ParseProcessRecord(PEVENT_RECORD record, EventQueue* queue) {
     std::memcpy(&parentPid, data + parentOffset, sizeof(parentPid));
     std::memcpy(&exitStatus, data + exitOffset, sizeof(exitStatus));
 
-    size_t nameOffset = sidOffset;
-    if (sidOffset < size) {
-        BYTE revision = data[sidOffset];
-        if (revision == SID_REVISION && sidOffset + 2 <= size) {
-            BYTE subAuthCount = data[sidOffset + 1];
-            if (subAuthCount <= SID_MAX_SUB_AUTHORITIES) {
-                size_t sidLen = 8u + 4u * static_cast<size_t>(subAuthCount);
-                if (sidOffset + sidLen <= size) {
-                    nameOffset = sidOffset + sidLen;
-                }
-            }
-        }
-    }
-
     RawProcessTraceEvent ev;
     ev.isStart = isStart;
     ev.pid = pid;
     ev.parentPid = parentPid;
     ev.exitStatus = exitStatus;
 
-    if (nameOffset < size) {
-        const char* rawName = reinterpret_cast<const char*>(data + nameOffset);
-        size_t maxLen = size - nameOffset;
-        size_t len = 0;
-        while (len < maxLen && rawName[len] != '\0') {
-            ++len;
-        }
-        bool printable = (len > 0);
-        for (size_t i = 0; i < len; ++i) {
-            unsigned char c = static_cast<unsigned char>(rawName[i]);
-            if (c < 0x20 || c == 0x7F) {
-                printable = false;
-                break;
-            }
-        }
-        if (printable) {
-            ev.imageFileName.assign(rawName, len);
-        }
+    // ImageFileName sits at the tail of UserData as a null-terminated string.
+    // Trim trailing NUL bytes, then walk backward to the preceding NUL (or minPayloadEnd).
+    size_t end = size;
+    while (end > minPayloadEnd && data[end - 1] == '\0') {
+        --end;
+    }
+
+    size_t start = end;
+    while (start > minPayloadEnd && data[start - 1] != '\0') {
+        --start;
+    }
+
+    if (end > start) {
+        ev.imageFileName.assign(reinterpret_cast<const char*>(data + start), end - start);
     }
 
     queue->Push(std::move(ev));
