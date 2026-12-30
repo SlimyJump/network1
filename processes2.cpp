@@ -5,9 +5,11 @@
 #include <cwchar>
 #include <fstream>
 #include <iostream>
+#include <locale>
 #include <mutex>
 #include <queue>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -46,7 +48,11 @@ public:
     explicit Logger(const wchar_t* logPath) {
         m_file.open(logPath, std::ios::out | std::ios::app);
         if (m_file.is_open()) {
-            m_file.imbue(std::locale(""));
+            try {
+                m_file.imbue(std::locale(""));
+            } catch (const std::runtime_error&) {
+                // Keep default locale if environment/system locale name is unsupported by libstdc++.
+            }
             m_ready = true;
         }
     }
