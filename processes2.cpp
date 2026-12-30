@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cwchar>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <queue>
@@ -32,26 +33,55 @@ static constexpr USHORT kEventIdProcessStart = 1;
 static constexpr USHORT kEventIdProcessStop  = 2;
 
 static const wchar_t* kSessionName = L"Processes2KernelProcessSession";
+static const wchar_t* kLogFileName = L"processes2.log";
 
 namespace {
 
 class Logger {
     std::mutex m_mutex;
+    std::wofstream m_file;
+    bool m_ready{false};
 
 public:
+    explicit Logger(const wchar_t* logPath) {
+        m_file.open(logPath, std::ios::out | std::ios::app);
+        if (m_file.is_open()) {
+            m_file.imbue(std::locale(""));
+            m_ready = true;
+        }
+    }
+
+    ~Logger() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_file.is_open()) {
+            m_file.flush();
+            m_file.close();
+        }
+    }
+
+    bool IsReady() const {
+        return m_ready;
+    }
+
     void Info(const std::wstring& msg) {
-        Write(std::wcout, msg);
+        Write(msg);
     }
 
     void Error(const std::wstring& msg) {
-        Write(std::wcerr, L"[ERROR] " + msg);
+        Write(L"[ERROR] " + msg);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::wcerr << L"[ERROR] " << msg << L'\n';
+        std::wcerr.flush();
     }
 
 private:
-    void Write(std::wostream& stream, const std::wstring& msg) {
+    void Write(const std::wstring& msg) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        stream << msg << L'\n';
-        stream.flush();
+        if (!m_ready) {
+            return;
+        }
+        m_file << msg << L'\n';
+        m_file.flush();
     }
 };
 
@@ -359,7 +389,12 @@ void StopSessionIfRunning(const wchar_t* sessionName) {
 } // namespace
 
 int main() {
-    Logger logger;
+    Logger logger(kLogFileName);
+    if (!logger.IsReady()) {
+        std::wcerr << L"[ERROR] Failed to open log file: " << kLogFileName << L'\n';
+        return 1;
+    }
+
     NtPathResolver pathResolver;
 
     const size_t propsSize = sizeof(EVENT_TRACE_PROPERTIES) + (MAX_PATH * 2 * sizeof(wchar_t));
@@ -430,7 +465,7 @@ int main() {
         ProcessTrace(&h, 1, nullptr, nullptr);
     });
 
-    logger.Info(L"Monitoring process starts and stops with full paths. Press Enter to exit...");
+    std::wcout << L"Logging process events to " << kLogFileName << L". Press Enter to stop...\n";
     std::wstring line;
     std::getline(std::wcin, line);
 
