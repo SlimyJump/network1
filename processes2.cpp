@@ -1,8 +1,8 @@
-#define _WIN32_WINNT 0x0600
+#define _WIN32_WINNT 0x0602
 
+#include <algorithm>
 #include <condition_variable>
-#include <cstring>
-#include <iomanip>
+#include <cwchar>
 #include <iostream>
 #include <mutex>
 #include <queue>
@@ -17,17 +17,21 @@
 #include <evntprov.h>
 #include <evntrace.h>
 #include <evntcons.h>
-#include <wmistr.h>
+#include <tdh.h>
 
-// Classic NT Kernel Logger Process event GUID: {3d6fa8d0-fe05-11d0-9dda-00c04fd7ba7c}
-static const GUID kProcessEventGuid = {
-    0x3d6fa8d0, 0xfe05, 0x11d0, {0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c}
+// Microsoft-Windows-Kernel-Process: {22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716}
+static const GUID kKernelProcessGuid = {
+    0x22fb2cd6, 0x0e7b, 0x422b, {0xa0, 0xc7, 0x2f, 0xad, 0x1f, 0xd0, 0xe7, 0x16}
 };
 
-// SystemTraceControlGuid: {9e814aad-3204-11d2-9a82-006008a86939}
-static const GUID kSystemTraceControlGuid = {
-    0x9e814aad, 0x3204, 0x11d2, {0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39}
-};
+// Kernel Process keyword for process events (0x10)
+static constexpr ULONGLONG kKeywordProcess = 0x10ULL;
+
+// Manifest event IDs for Microsoft-Windows-Kernel-Process
+static constexpr USHORT kEventIdProcessStart = 1;
+static constexpr USHORT kEventIdProcessStop  = 2;
+
+static const wchar_t* kSessionName = L"Processes2KernelProcessSession";
 
 namespace {
 
@@ -51,22 +55,22 @@ private:
     }
 };
 
-struct RawProcessTraceEvent {
+struct DecodedProcessEvent {
     bool isStart{false};
     DWORD pid{0};
     DWORD parentPid{0};
-    LONG exitStatus{0};
-    std::string imageFileName;
+    LONG exitCode{0};
+    std::wstring imageName;
 };
 
 class EventQueue {
     std::mutex m_mutex;
     std::condition_variable m_cv;
-    std::queue<RawProcessTraceEvent> m_queue;
+    std::queue<DecodedProcessEvent> m_queue;
     bool m_stopped{false};
 
 public:
-    void Push(RawProcessTraceEvent ev) {
+    void Push(DecodedProcessEvent ev) {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_stopped) {
@@ -77,7 +81,7 @@ public:
         m_cv.notify_one();
     }
 
-    bool Pop(RawProcessTraceEvent& outEv) {
+    bool Pop(DecodedProcessEvent& outEv) {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_cv.wait(lock, [this] { return m_stopped || !m_queue.empty(); });
         if (m_queue.empty()) {
@@ -119,18 +123,52 @@ public:
     }
 };
 
-std::wstring ToWide(const std::string& narrow) {
-    if (narrow.empty()) {
-        return L"<unknown>";
+// Converts "\Device\HarddiskVolume3\Windows\System32\conhost.exe" -> "C:\Windows\System32\conhost.exe"
+class NtPathResolver {
+    std::vector<std::pair<std::wstring, std::wstring>> m_deviceToDrive;
+
+public:
+    NtPathResolver() {
+        wchar_t drives[512]{};
+        DWORD len = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives)) - 1, drives);
+        if (len == 0 || len >= std::size(drives)) {
+            return;
+        }
+
+        for (const wchar_t* p = drives; *p != L'\0'; p += std::wcslen(p) + 1) {
+            std::wstring driveLetter(p); // e.g. L"C:\\"
+            if (driveLetter.size() >= 2 && driveLetter[1] == L':') {
+                std::wstring dosDevice = driveLetter.substr(0, 2); // e.g. L"C:"
+                wchar_t ntTarget[MAX_PATH * 2]{};
+                if (QueryDosDeviceW(dosDevice.c_str(), ntTarget, static_cast<DWORD>(std::size(ntTarget))) > 0) {
+                    std::wstring ntPrefix(ntTarget);
+                    if (!ntPrefix.empty()) {
+                        m_deviceToDrive.emplace_back(std::move(ntPrefix), dosDevice);
+                    }
+                }
+            }
+        }
     }
-    int len = MultiByteToWideChar(CP_ACP, 0, narrow.data(), static_cast<int>(narrow.size()), nullptr, 0);
-    if (len <= 0) {
-        return L"<encoding error>";
+
+    std::wstring ToWin32Path(const std::wstring& rawPath) const {
+        if (rawPath.empty()) {
+            return rawPath;
+        }
+        for (const auto& entry : m_deviceToDrive) {
+            const std::wstring& ntPrefix = entry.first;
+            const std::wstring& dosDevice = entry.second;
+            if (rawPath.size() >= ntPrefix.size() &&
+                _wcsnicmp(rawPath.c_str(), ntPrefix.c_str(), ntPrefix.size()) == 0) {
+                std::wstring rest = rawPath.substr(ntPrefix.size());
+                if (!rest.empty() && rest[0] != L'\\') {
+                    return dosDevice + L"\\" + rest;
+                }
+                return dosDevice + rest;
+            }
+        }
+        return rawPath;
     }
-    std::wstring wide(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, narrow.data(), static_cast<int>(narrow.size()), wide.data(), len);
-    return wide;
-}
+};
 
 std::wstring BaseNameFromPath(const std::wstring& path) {
     size_t pos = path.find_last_of(L"\\/");
@@ -140,118 +178,189 @@ std::wstring BaseNameFromPath(const std::wstring& path) {
     return path.substr(pos + 1);
 }
 
-// Classic Process TypeGroup1 layout:
-// UniqueProcessKey (pointer), ProcessId (ULONG), ParentId (ULONG), SessionId (ULONG),
-// ExitStatus (LONG), DirectoryTableBase (pointer), UserSID (variable/optional), ImageFileName (final string)
-void ParseProcessRecord(PEVENT_RECORD record, EventQueue* queue) {
-    if (!record || !queue) {
-        return;
+bool ReadUInt32Property(PEVENT_RECORD record, const wchar_t* propName, DWORD& outVal) {
+    PROPERTY_DATA_DESCRIPTOR desc{};
+    desc.PropertyName = reinterpret_cast<ULONGLONG>(propName);
+    desc.ArrayIndex = ULONG_MAX;
+
+    DWORD val = 0;
+    ULONG status = TdhGetProperty(record, 0, nullptr, 1, &desc, sizeof(val), reinterpret_cast<PBYTE>(&val));
+    if (status != ERROR_SUCCESS) {
+        return false;
+    }
+    outVal = val;
+    return true;
+}
+
+bool ReadInt32Property(PEVENT_RECORD record, const wchar_t* propName, LONG& outVal) {
+    PROPERTY_DATA_DESCRIPTOR desc{};
+    desc.PropertyName = reinterpret_cast<ULONGLONG>(propName);
+    desc.ArrayIndex = ULONG_MAX;
+
+    LONG val = 0;
+    ULONG status = TdhGetProperty(record, 0, nullptr, 1, &desc, sizeof(val), reinterpret_cast<PBYTE>(&val));
+    if (status != ERROR_SUCCESS) {
+        return false;
+    }
+    outVal = val;
+    return true;
+}
+
+std::wstring ReadStringProperty(PEVENT_RECORD record, const wchar_t* propName) {
+    PROPERTY_DATA_DESCRIPTOR desc{};
+    desc.PropertyName = reinterpret_cast<ULONGLONG>(propName);
+    desc.ArrayIndex = ULONG_MAX;
+
+    ULONG propSize = 0;
+    ULONG status = TdhGetPropertySize(record, 0, nullptr, 1, &desc, &propSize);
+    if (status != ERROR_SUCCESS || propSize == 0) {
+        return {};
     }
 
-    UCHAR opcode = record->EventHeader.EventDescriptor.Opcode;
-    bool isStart = (opcode == EVENT_TRACE_TYPE_START);
-    bool isStop = (opcode == EVENT_TRACE_TYPE_END);
-    if (!isStart && !isStop) {
-        return;
+    std::vector<BYTE> buf(propSize + sizeof(wchar_t) * 2, 0);
+    status = TdhGetProperty(record, 0, nullptr, 1, &desc, propSize, buf.data());
+    if (status != ERROR_SUCCESS) {
+        return {};
     }
 
-    const BYTE* data = static_cast<const BYTE*>(record->UserData);
-    ULONG size = record->UserDataLength;
-    if (!data || size == 0) {
-        return;
+    if (propSize >= sizeof(wchar_t)) {
+        const wchar_t* wStr = reinterpret_cast<const wchar_t*>(buf.data());
+        size_t maxWChars = propSize / sizeof(wchar_t);
+        size_t wLen = 0;
+        while (wLen < maxWChars && wStr[wLen] != L'\0') {
+            ++wLen;
+        }
+        if (wLen > 0 && wStr[0] != L'\0') {
+            bool plausibleWide = true;
+            for (size_t i = 0; i < std::min<size_t>(wLen, 8); ++i) {
+                if (wStr[i] == 0xFFFE || wStr[i] == 0xFFFF) {
+                    plausibleWide = false;
+                    break;
+                }
+            }
+            if (plausibleWide) {
+                return std::wstring(wStr, wLen);
+            }
+        }
     }
 
-    const size_t ptrSize = (record->EventHeader.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER) ? 8 : 4;
-    const size_t pidOffset = ptrSize;
-    const size_t parentOffset = ptrSize + 4;
-    const size_t exitOffset = ptrSize + 12;
-    const size_t minPayloadEnd = ptrSize * 2 + 16;
-
-    if (size < minPayloadEnd) {
-        return;
+    const char* aStr = reinterpret_cast<const char*>(buf.data());
+    size_t aLen = 0;
+    while (aLen < propSize && aStr[aLen] != '\0') {
+        ++aLen;
+    }
+    if (aLen == 0) {
+        return {};
     }
 
-    DWORD pid = 0;
-    DWORD parentPid = 0;
-    LONG exitStatus = 0;
-    std::memcpy(&pid, data + pidOffset, sizeof(pid));
-    std::memcpy(&parentPid, data + parentOffset, sizeof(parentPid));
-    std::memcpy(&exitStatus, data + exitOffset, sizeof(exitStatus));
-
-    RawProcessTraceEvent ev;
-    ev.isStart = isStart;
-    ev.pid = pid;
-    ev.parentPid = parentPid;
-    ev.exitStatus = exitStatus;
-
-    // ImageFileName sits at the tail of UserData as a null-terminated string.
-    // Trim trailing NUL bytes, then walk backward to the preceding NUL (or minPayloadEnd).
-    size_t end = size;
-    while (end > minPayloadEnd && data[end - 1] == '\0') {
-        --end;
+    int wideLen = MultiByteToWideChar(CP_UTF8, 0, aStr, static_cast<int>(aLen), nullptr, 0);
+    UINT cp = (wideLen > 0) ? CP_UTF8 : CP_ACP;
+    if (wideLen <= 0) {
+        wideLen = MultiByteToWideChar(CP_ACP, 0, aStr, static_cast<int>(aLen), nullptr, 0);
+    }
+    if (wideLen <= 0) {
+        return {};
     }
 
-    size_t start = end;
-    while (start > minPayloadEnd && data[start - 1] != '\0') {
-        --start;
-    }
-
-    if (end > start) {
-        ev.imageFileName.assign(reinterpret_cast<const char*>(data + start), end - start);
-    }
-
-    queue->Push(std::move(ev));
+    std::wstring result(static_cast<size_t>(wideLen), L'\0');
+    MultiByteToWideChar(cp, 0, aStr, static_cast<int>(aLen), result.data(), wideLen);
+    return result;
 }
 
 VOID WINAPI OnEventRecord(PEVENT_RECORD record) {
     if (!record || !record->UserContext) {
         return;
     }
-    auto* queue = static_cast<EventQueue*>(record->UserContext);
-
-    if (IsEqualGUID(record->EventHeader.ProviderId, kProcessEventGuid)) {
-        ParseProcessRecord(record, queue);
+    if (!IsEqualGUID(record->EventHeader.ProviderId, kKernelProcessGuid)) {
+        return;
     }
+
+    USHORT eventId = record->EventHeader.EventDescriptor.Id;
+    bool isStart = (eventId == kEventIdProcessStart);
+    bool isStop  = (eventId == kEventIdProcessStop);
+    if (!isStart && !isStop) {
+        return;
+    }
+
+    ULONG infoSize = 0;
+    ULONG status = TdhGetEventInformation(record, 0, nullptr, nullptr, &infoSize);
+    if (status != ERROR_INSUFFICIENT_BUFFER || infoSize == 0) {
+        return;
+    }
+    std::vector<BYTE> infoBuf(infoSize, 0);
+    status = TdhGetEventInformation(
+        record, 0, nullptr, reinterpret_cast<PTRACE_EVENT_INFO>(infoBuf.data()), &infoSize
+    );
+    if (status != ERROR_SUCCESS) {
+        return;
+    }
+
+    DecodedProcessEvent ev;
+    ev.isStart = isStart;
+
+    if (!ReadUInt32Property(record, L"ProcessID", ev.pid)) {
+        ReadUInt32Property(record, L"ProcessId", ev.pid);
+    }
+
+    if (isStart) {
+        if (!ReadUInt32Property(record, L"ParentProcessID", ev.parentPid)) {
+            ReadUInt32Property(record, L"ParentId", ev.parentPid);
+        }
+        ev.imageName = ReadStringProperty(record, L"ImageName");
+        if (ev.imageName.empty()) {
+            ev.imageName = ReadStringProperty(record, L"ImageFileName");
+        }
+    } else {
+        if (!ReadInt32Property(record, L"ExitCode", ev.exitCode)) {
+            ReadInt32Property(record, L"ExitStatus", ev.exitCode);
+        }
+    }
+
+    auto* queue = static_cast<EventQueue*>(record->UserContext);
+    queue->Push(std::move(ev));
 }
 
-void ConsumerWorker(EventQueue& queue, ProcessPathCache& pathCache, Logger& logger) {
-    RawProcessTraceEvent ev;
+void ConsumerWorker(EventQueue& queue, ProcessPathCache& pathCache, const NtPathResolver& resolver, Logger& logger) {
+    DecodedProcessEvent ev;
     while (queue.Pop(ev)) {
-        std::wstring wideNameOrPath = ToWide(ev.imageFileName);
-        std::wstring procName = BaseNameFromPath(wideNameOrPath);
         std::wostringstream oss;
-
         if (ev.isStart) {
-            if (!ev.imageFileName.empty()) {
-                pathCache.Store(ev.pid, wideNameOrPath);
+            std::wstring fullPath = resolver.ToWin32Path(ev.imageName);
+            std::wstring procName = !fullPath.empty() ? BaseNameFromPath(fullPath) : L"<unknown>";
+            if (!fullPath.empty()) {
+                pathCache.Store(ev.pid, fullPath);
                 oss << L"[STARTED] " << procName << L" (PID " << ev.pid
-                    << L", PPID " << ev.parentPid << L") -> " << wideNameOrPath;
+                    << L", PPID " << ev.parentPid << L") -> " << fullPath;
             } else {
                 oss << L"[STARTED] <unknown> (PID " << ev.pid
-                    << L", PPID " << ev.parentPid << L") -> <no image name in record>";
+                    << L", PPID " << ev.parentPid << L") -> <path unavailable>";
             }
         } else {
             std::wstring cachedPath;
-            bool hasCached = pathCache.Take(ev.pid, cachedPath);
-            const std::wstring& displayPath = !ev.imageFileName.empty()
-                ? wideNameOrPath
-                : (hasCached ? cachedPath : L"<path not cached>");
-            std::wstring displayName = (!ev.imageFileName.empty() || hasCached)
-                ? BaseNameFromPath(displayPath)
-                : L"<unknown>";
-
+            bool found = pathCache.Take(ev.pid, cachedPath);
+            std::wstring displayPath = found ? cachedPath : L"<path not cached>";
+            std::wstring displayName = found ? BaseNameFromPath(displayPath) : L"<unknown>";
             oss << L"[STOPPED] " << displayName << L" (PID " << ev.pid
-                << L", Exit: " << ev.exitStatus << L") -> " << displayPath;
+                << L", Exit: " << ev.exitCode << L") -> " << displayPath;
         }
-
         logger.Info(oss.str());
     }
+}
+
+void StopSessionIfRunning(const wchar_t* sessionName) {
+    const size_t propsSize = sizeof(EVENT_TRACE_PROPERTIES) + (MAX_PATH * 2 * sizeof(wchar_t));
+    std::vector<BYTE> buf(propsSize, 0);
+    auto* props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(buf.data());
+    props->Wnode.BufferSize = static_cast<ULONG>(propsSize);
+    props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+    ControlTraceW(0, sessionName, props, EVENT_TRACE_CONTROL_STOP);
 }
 
 } // namespace
 
 int main() {
     Logger logger;
+    NtPathResolver pathResolver;
 
     const size_t propsSize = sizeof(EVENT_TRACE_PROPERTIES) + (MAX_PATH * 2 * sizeof(wchar_t));
     std::vector<BYTE> propsBuf(propsSize, 0);
@@ -260,35 +369,47 @@ int main() {
     props->Wnode.BufferSize = static_cast<ULONG>(propsSize);
     props->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props->Wnode.ClientContext = 1;
-    props->Wnode.Guid = kSystemTraceControlGuid;
-    props->EnableFlags = EVENT_TRACE_FLAG_PROCESS;
+    props->EnableFlags = 0;
     props->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
 
-    std::vector<BYTE> stopBuf(propsSize, 0);
-    auto* stopProps = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(stopBuf.data());
-    stopProps->Wnode.BufferSize = static_cast<ULONG>(propsSize);
-    stopProps->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-    ControlTraceW(0, KERNEL_LOGGER_NAMEW, stopProps, EVENT_TRACE_CONTROL_STOP);
+    StopSessionIfRunning(kSessionName);
 
     TRACEHANDLE sessionHandle = 0;
-    ULONG status = StartTraceW(&sessionHandle, KERNEL_LOGGER_NAMEW, props);
+    ULONG status = StartTraceW(&sessionHandle, kSessionName, props);
     if (status != ERROR_SUCCESS) {
-        logger.Error(L"StartTraceW(KERNEL_LOGGER_NAMEW) failed with Win32 error " +
-                     std::to_wstring(status) +
+        logger.Error(L"StartTraceW failed with Win32 error " + std::to_wstring(status) +
                      (status == ERROR_ACCESS_DENIED ? L" (Run terminal as Administrator)" : L""));
         return 1;
     }
-    logger.Info(L"[OK] StartTraceW(KERNEL_LOGGER_NAMEW)");
+    logger.Info(L"[OK] StartTraceW");
+
+    status = EnableTraceEx2(
+        sessionHandle,
+        &kKernelProcessGuid,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        TRACE_LEVEL_INFORMATION,
+        kKeywordProcess,
+        0,
+        0,
+        nullptr
+    );
+    if (status != ERROR_SUCCESS) {
+        logger.Error(L"EnableTraceEx2(Microsoft-Windows-Kernel-Process) failed with Win32 error " +
+                     std::to_wstring(status));
+        ControlTraceW(sessionHandle, kSessionName, props, EVENT_TRACE_CONTROL_STOP);
+        return 1;
+    }
+    logger.Info(L"[OK] EnableTraceEx2(Microsoft-Windows-Kernel-Process)");
 
     EventQueue queue;
     ProcessPathCache pathCache;
     std::thread worker([&] {
-        ConsumerWorker(queue, pathCache, logger);
+        ConsumerWorker(queue, pathCache, pathResolver, logger);
     });
 
     EVENT_TRACE_LOGFILEW logFile{};
-    logFile.LoggerName = const_cast<LPWSTR>(KERNEL_LOGGER_NAMEW);
+    logFile.LoggerName = const_cast<LPWSTR>(kSessionName);
     logFile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
     logFile.EventRecordCallback = OnEventRecord;
     logFile.Context = &queue;
@@ -297,7 +418,7 @@ int main() {
     if (traceHandle == INVALID_PROCESSTRACE_HANDLE) {
         DWORD err = GetLastError();
         logger.Error(L"OpenTraceW failed with Win32 error " + std::to_wstring(err));
-        ControlTraceW(sessionHandle, KERNEL_LOGGER_NAMEW, props, EVENT_TRACE_CONTROL_STOP);
+        ControlTraceW(sessionHandle, kSessionName, props, EVENT_TRACE_CONTROL_STOP);
         queue.Stop();
         if (worker.joinable()) worker.join();
         return 1;
@@ -309,11 +430,17 @@ int main() {
         ProcessTrace(&h, 1, nullptr, nullptr);
     });
 
-    logger.Info(L"Monitoring process starts and stops via ETW. Press Enter to exit...");
+    logger.Info(L"Monitoring process starts and stops with full paths. Press Enter to exit...");
     std::wstring line;
     std::getline(std::wcin, line);
 
-    ControlTraceW(sessionHandle, KERNEL_LOGGER_NAMEW, props, EVENT_TRACE_CONTROL_STOP);
+    EnableTraceEx2(
+        sessionHandle,
+        &kKernelProcessGuid,
+        EVENT_CONTROL_CODE_DISABLE_PROVIDER,
+        0, 0, 0, 0, nullptr
+    );
+    ControlTraceW(sessionHandle, kSessionName, props, EVENT_TRACE_CONTROL_STOP);
     CloseTrace(traceHandle);
 
     if (traceThread.joinable()) {
