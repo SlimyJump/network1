@@ -165,8 +165,9 @@ void ParseProcessRecord(PEVENT_RECORD record, EventQueue* queue) {
     const size_t pidOffset = ptrSize;
     const size_t parentOffset = ptrSize + 4;
     const size_t exitOffset = ptrSize + 12;
+    const size_t sidOffset = ptrSize * 2 + 16;
 
-    if (size < exitOffset + 4) {
+    if (size < sidOffset) {
         return;
     }
 
@@ -177,23 +178,43 @@ void ParseProcessRecord(PEVENT_RECORD record, EventQueue* queue) {
     std::memcpy(&parentPid, data + parentOffset, sizeof(parentPid));
     std::memcpy(&exitStatus, data + exitOffset, sizeof(exitStatus));
 
+    size_t nameOffset = sidOffset;
+    if (sidOffset < size) {
+        BYTE revision = data[sidOffset];
+        if (revision == SID_REVISION && sidOffset + 2 <= size) {
+            BYTE subAuthCount = data[sidOffset + 1];
+            if (subAuthCount <= SID_MAX_SUB_AUTHORITIES) {
+                size_t sidLen = 8u + 4u * static_cast<size_t>(subAuthCount);
+                if (sidOffset + sidLen <= size) {
+                    nameOffset = sidOffset + sidLen;
+                }
+            }
+        }
+    }
+
     RawProcessTraceEvent ev;
     ev.isStart = isStart;
     ev.pid = pid;
     ev.parentPid = parentPid;
     ev.exitStatus = exitStatus;
 
-    size_t scanStart = exitOffset + 4;
-    for (size_t i = scanStart; i < size; ++i) {
-        if (data[i] >= 0x20 && data[i] < 0x7F) {
-            size_t end = i;
-            while (end < size && data[end] != '\0') {
-                ++end;
-            }
-            if (end > i) {
-                ev.imageFileName.assign(reinterpret_cast<const char*>(data + i), end - i);
+    if (nameOffset < size) {
+        const char* rawName = reinterpret_cast<const char*>(data + nameOffset);
+        size_t maxLen = size - nameOffset;
+        size_t len = 0;
+        while (len < maxLen && rawName[len] != '\0') {
+            ++len;
+        }
+        bool printable = (len > 0);
+        for (size_t i = 0; i < len; ++i) {
+            unsigned char c = static_cast<unsigned char>(rawName[i]);
+            if (c < 0x20 || c == 0x7F) {
+                printable = false;
                 break;
             }
+        }
+        if (printable) {
+            ev.imageFileName.assign(rawName, len);
         }
     }
 
@@ -214,15 +235,15 @@ VOID WINAPI OnEventRecord(PEVENT_RECORD record) {
 void ConsumerWorker(EventQueue& queue, ProcessPathCache& pathCache, Logger& logger) {
     RawProcessTraceEvent ev;
     while (queue.Pop(ev)) {
-        std::wstring widePath = ToWide(ev.imageFileName);
-        std::wstring procName = BaseNameFromPath(widePath);
+        std::wstring wideNameOrPath = ToWide(ev.imageFileName);
+        std::wstring procName = BaseNameFromPath(wideNameOrPath);
         std::wostringstream oss;
 
         if (ev.isStart) {
             if (!ev.imageFileName.empty()) {
-                pathCache.Store(ev.pid, widePath);
+                pathCache.Store(ev.pid, wideNameOrPath);
                 oss << L"[STARTED] " << procName << L" (PID " << ev.pid
-                    << L", PPID " << ev.parentPid << L") -> " << widePath;
+                    << L", PPID " << ev.parentPid << L") -> " << wideNameOrPath;
             } else {
                 oss << L"[STARTED] <unknown> (PID " << ev.pid
                     << L", PPID " << ev.parentPid << L") -> <no image name in record>";
@@ -231,7 +252,7 @@ void ConsumerWorker(EventQueue& queue, ProcessPathCache& pathCache, Logger& logg
             std::wstring cachedPath;
             bool hasCached = pathCache.Take(ev.pid, cachedPath);
             const std::wstring& displayPath = !ev.imageFileName.empty()
-                ? widePath
+                ? wideNameOrPath
                 : (hasCached ? cachedPath : L"<path not cached>");
             std::wstring displayName = (!ev.imageFileName.empty() || hasCached)
                 ? BaseNameFromPath(displayPath)
