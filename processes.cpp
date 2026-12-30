@@ -1,8 +1,11 @@
 #define _WIN32_DCOM
+#define _WIN32_WINNT 0x0600
 #include <iostream>
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <mutex>
 #include <windows.h>
 #include <wbemidl.h>
 #include <comdef.h>
@@ -24,12 +27,63 @@ static bool CheckHr(HRESULT hr, const wchar_t* step) {
     return true;
 }
 
+static std::wstring GetExecutablePathByPid(DWORD pid, DWORD& outWin32Error) {
+    outWin32Error = ERROR_SUCCESS;
+    if (pid == 0) {
+        outWin32Error = ERROR_INVALID_PARAMETER;
+        return L"<unknown path>";
+    }
+
+    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProcess) {
+        outWin32Error = GetLastError();
+        return L"<unknown path>";
+    }
+
+    DWORD bufferSize = 32768;
+    std::wstring path(bufferSize, L'\0');
+    BOOL ok = QueryFullProcessImageNameW(hProcess, 0, path.data(), &bufferSize);
+    if (!ok) {
+        outWin32Error = GetLastError();
+        CloseHandle(hProcess);
+        return L"<unknown path>";
+    }
+
+    path.resize(bufferSize);
+    CloseHandle(hProcess);
+    return path;
+}
+
+class ProcessPathCache {
+    std::mutex m_mutex;
+    std::unordered_map<DWORD, std::wstring> m_paths;
+
+public:
+    void Store(DWORD pid, const std::wstring& fullPath) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_paths[pid] = fullPath;
+    }
+
+    bool Take(DWORD pid, std::wstring& outPath) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_paths.find(pid);
+        if (it == m_paths.end()) {
+            return false;
+        }
+        outPath = std::move(it->second);
+        m_paths.erase(it);
+        return true;
+    }
+};
+
 class ProcessEventSink : public IWbemObjectSink {
     LONG m_refCount{1};
     bool m_isStartEvent;
+    ProcessPathCache& m_pathCache;
 
 public:
-    explicit ProcessEventSink(bool isStartEvent) : m_isStartEvent(isStartEvent) {}
+    ProcessEventSink(bool isStartEvent, ProcessPathCache& pathCache)
+        : m_isStartEvent(isStartEvent), m_pathCache(pathCache) {}
 
     ULONG STDMETHODCALLTYPE AddRef() override {
         return InterlockedIncrement(&m_refCount);
@@ -64,7 +118,7 @@ public:
 
             _variant_t varName, varPid, varExit;
             std::wstring name = L"<unknown>";
-            long pid = 0;
+            long pidSigned = 0;
 
             HRESULT hrName = obj->Get(L"ProcessName", 0, &varName, nullptr, nullptr);
             if (SUCCEEDED(hrName) && varName.vt == VT_BSTR && varName.bstrVal) {
@@ -75,13 +129,24 @@ public:
 
             HRESULT hrPid = obj->Get(L"ProcessID", 0, &varPid, nullptr, nullptr);
             if (SUCCEEDED(hrPid) && (varPid.vt == VT_I4 || varPid.vt == VT_UI4)) {
-                pid = varPid.lVal;
+                pidSigned = varPid.lVal;
             } else if (FAILED(hrPid)) {
                 std::wcerr << L"[WARN] Get(ProcessID) failed: " << FormatHr(hrPid) << L"\n";
             }
 
+            DWORD pid = static_cast<DWORD>(pidSigned);
+
             if (m_isStartEvent) {
-                std::wcout << L"[STARTED] " << name << L" (PID " << pid << L")\n";
+                DWORD win32Err = ERROR_SUCCESS;
+                std::wstring fullPath = GetExecutablePathByPid(pid, win32Err);
+                if (win32Err == ERROR_SUCCESS) {
+                    m_pathCache.Store(pid, fullPath);
+                    std::wcout << L"[STARTED] " << name << L" (PID " << pid
+                               << L") -> " << fullPath << L"\n";
+                } else {
+                    std::wcout << L"[STARTED] " << name << L" (PID " << pid
+                               << L") -> <path unavailable, Win32 error " << win32Err << L">\n";
+                }
             } else {
                 long exitCode = 0;
                 HRESULT hrExit = obj->Get(L"ExitStatus", 0, &varExit, nullptr, nullptr);
@@ -90,8 +155,15 @@ public:
                 } else if (FAILED(hrExit)) {
                     std::wcerr << L"[WARN] Get(ExitStatus) failed: " << FormatHr(hrExit) << L"\n";
                 }
-                std::wcout << L"[STOPPED] " << name << L" (PID " << pid
-                           << L", Exit: " << exitCode << L")\n";
+
+                std::wstring cachedPath;
+                if (m_pathCache.Take(pid, cachedPath)) {
+                    std::wcout << L"[STOPPED] " << name << L" (PID " << pid
+                               << L", Exit: " << exitCode << L") -> " << cachedPath << L"\n";
+                } else {
+                    std::wcout << L"[STOPPED] " << name << L" (PID " << pid
+                               << L", Exit: " << exitCode << L") -> <path not cached>\n";
+                }
             }
         }
         return WBEM_S_NO_ERROR;
@@ -155,8 +227,9 @@ int wmain() {
         return 1;
     }
 
-    auto* startSink = new ProcessEventSink(true);
-    auto* stopSink = new ProcessEventSink(false);
+    ProcessPathCache pathCache;
+    auto* startSink = new ProcessEventSink(true, pathCache);
+    auto* stopSink = new ProcessEventSink(false, pathCache);
 
     BSTR wql = SysAllocString(L"WQL");
     BSTR startQuery = SysAllocString(L"SELECT * FROM Win32_ProcessStartTrace");
@@ -185,7 +258,7 @@ int wmain() {
         return 1;
     }
 
-    std::wcout << L"Monitoring process starts and stops. Press Enter to exit...\n";
+    std::wcout << L"Monitoring process starts and stops with full paths. Press Enter to exit...\n";
     std::wstring line;
     std::getline(std::wcin, line);
 
