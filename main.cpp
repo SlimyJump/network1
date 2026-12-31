@@ -1,3 +1,18 @@
+/*
+This complete Windows C++ program captures raw IPv4 packets into per-adapter .pcap files 
+using Winsock2 raw sockets (SIO_RCVALL) when run with Administrator privileges, 
+and automatically falls back to a 3-second IP Helper polling capture when run without elevation (WSAEACCES).
+In fallback mode, it records 
+    interface byte/packet/error/discard deltas, 
+    TCP/UDP stack counter deltas, 
+    IPv4/IPv6 socket lifecycles, 
+    process names via Toolhelp snapshots, 
+    and post-capture PID/image-path checks, 
+    writing the full structured report to network_activity.json. 
+    It also prints a concise console summary at the end of either
+    capture path and cleans up Winsock resources before exiting.
+*/
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif

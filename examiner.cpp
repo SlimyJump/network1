@@ -1,3 +1,17 @@
+/*
+Examines network_activity.json and outputs a full network summary covering
+    PIDs
+    process names
+    traffic/interface totals
+    TCP/UDP protocol deltas
+    public endpoints
+    connection churn
+    wildcard listeners
+    diagnostic/review flags
+    and post-capture PID checks. 
+    It breaks down socket activity per process and PID (total, established, public, listen, udp)
+    along with local-to-remote addresses and TCP state histories. 
+*/
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
