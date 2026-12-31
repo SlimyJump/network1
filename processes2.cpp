@@ -1,3 +1,7 @@
+//
+// shows processes started, stopped
+//  shows pid and executable path
+
 #define _WIN32_WINNT 0x0602
 
 #include <algorithm>
